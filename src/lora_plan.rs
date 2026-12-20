@@ -296,3 +296,127 @@ pub fn runtime_bytes(plan: &[LoraPlanEntry], loras: &[Lora]) -> usize {
     let (a_bytes, b_bytes) = runtime_factor_bytes(plan, loras);
     a_bytes + b_bytes
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::LoraEntry;
+
+    /// A fused parent whose B halves carry distinguishable values: each half's factors must be exactly the parent's
+    /// row range, and each half's delta must equal the explicit `mult * B[rows] @ (A @ x)` reference. An out-of-range
+    /// record is a descriptive error, never a silent skip.
+    #[test]
+    fn fused_halves_slice_their_own_rows() {
+        let (in_dim, rank, qkv_rows, gate_rows) = (8, 4, 8, 4);
+        let out_dim = qkv_rows + gate_rows;
+        let mut seed = 0x1234_5678_dead_beefu64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0 };
+        let a: Vec<f32> = (0..rank * in_dim).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|_| rnd()).collect();
+        let loras = [Lora {
+            scale: 1.0,
+            alpha: 0.0,
+            entries: [(
+                "blk.0.attn_qkv_gate.weight".to_string(),
+                LoraEntry { rank, in_dim, out_dim, n_expert: 1, a: vec![a.clone()], b: vec![b.clone()] },
+            )].into_iter().collect(),
+        }];
+        let rec = |proj: DenseProj, rows: usize, b_off: usize| LoraPlanEntry {
+            adapter: 0, source: "blk.0.attn_qkv_gate.weight".into(), layer: Some(0), proj: Some(proj),
+            in_dim, out_dim: rows, mult: 1.0, rank, eff_rank: rank, a_off: 0, b_off, base_ptr: None, eligible: true,
+            disp: Disposition::Runtime, reason: None,
+        };
+        let x: Vec<f32> = (0..in_dim).map(|i| i as f32 * 0.25 + 0.1).collect();
+        let h: Vec<f32> = (0..rank).map(|r| a[r * in_dim..(r + 1) * in_dim].iter().zip(&x).map(|(p, q)| p * q).sum()).collect();
+        for (proj, rows, b_off) in [(DenseProj::Q, qkv_rows, 0), (DenseProj::Gate, gate_rows, qkv_rows * rank)] {
+            let (fa, fb) = rec(proj, rows, b_off).factors_checked(&loras).unwrap();
+            // The shared A in full, and B over exactly this record's rows.
+            assert_eq!(fa, &a[..], "the fused halves share the whole A");
+            assert_eq!(fb, &b[b_off..b_off + rows * rank], "B over the record's rows only");
+            // The half's delta equals the explicit reference over the parent's row range: B[rows] @ (A @ x).
+            let base_row = b_off / rank;
+            for o in 0..rows {
+                let got: f32 = (0..rank).map(|r| fb[o * rank + r] * h[r]).sum();
+                let want: f32 = (0..rank).map(|r| b[(base_row + o) * rank + r] * h[r]).sum();
+                assert!((got - want).abs() < 1e-6, "{proj:?} half row {o}: {got} vs {want}");
+            }
+        }
+        // A record whose B range does not fit errors with the offsets in the message.
+        let bad = rec(DenseProj::Gate, gate_rows, (out_dim - 1) * rank);
+        let err = bad.factors_checked(&loras).unwrap_err().to_string();
+        assert!(err.contains("attn_qkv_gate") && err.contains("rank 4"), "descriptive error, got: {err}");
+    }
+
+    /// A fused source whose halves use disjoint contiguous column subsets (the Pi-Agent v5 pattern: Qkv on A rows
+    /// 0..h, gate on A rows h..rank) compacts losslessly: each half's `factors_gpu` returns the offset A view and
+    /// the packed B, and its delta equals the full-rank delta. Fully populated or all-zero halves are not compacted.
+    #[test]
+    fn fused_compaction_is_lossless() {
+        let (in_dim, rank, qkv_rows, gate_rows) = (8, 8, 8, 8);
+        let out_dim = qkv_rows + gate_rows;
+        let half = rank / 2;
+        // Qkv's B occupies columns 0..half, gate's columns half..rank; the other half of every row is zero.
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| (i as f32) * 0.1 - 0.4).collect();
+        let mut b = vec![0.0f32; out_dim * rank];
+        for r in 0..out_dim {
+            let cols = if r < qkv_rows { 0..half } else { half..rank };
+            for c in cols {
+                b[r * rank + c] = ((r * rank + c) as f32) * 0.05 + 0.2;
+            }
+        }
+        let loras = [Lora {
+            scale: 1.0, alpha: 0.0,
+            entries: [(
+                "blk.0.attn_qkv_gate.weight".to_string(),
+                LoraEntry { rank, in_dim, out_dim, n_expert: 1, a: vec![a.clone()], b: vec![b.clone()] },
+            )].into_iter().collect(),
+        }];
+        // build()'s compaction detection: each half's active range is a proper contiguous subset.
+        let (qkv_eff, qkv_off) = match compact_range(&b, 0, qkv_rows, rank) {
+            Some((s, e)) => (e - s, s), None => (rank, 0),
+        };
+        let (gate_eff, gate_off) = match compact_range(&b, qkv_rows, gate_rows, rank) {
+            Some((s, e)) => (e - s, s), None => (rank, 0),
+        };
+        assert_eq!((qkv_eff, qkv_off), (half, 0), "Qkv compacts to columns 0..{half}");
+        assert_eq!((gate_eff, gate_off), (half, half), "gate compacts to columns {half}..{rank}");
+        let rec = |proj: DenseProj, rows: usize, b_off: usize, eff_rank: usize, a_off: usize| LoraPlanEntry {
+            adapter: 0, source: "blk.0.attn_qkv_gate.weight".into(), layer: Some(0), proj: Some(proj),
+            in_dim, out_dim: rows, mult: 1.0, rank, eff_rank, a_off, b_off, base_ptr: None, eligible: true,
+            disp: Disposition::Runtime, reason: None,
+        };
+        let x: Vec<f32> = (0..in_dim).map(|i| i as f32 * 0.25 + 0.1).collect();
+        // The full-rank delta reference: h = A @ x over all rank rows, then B @ h over the half's rows.
+        let h_full: Vec<f32> = (0..rank).map(|r| a[r * in_dim..(r + 1) * in_dim].iter().zip(&x).map(|(p, q)| p * q).sum()).collect();
+        for (proj, rows, b_off, eff_rank, a_off) in [
+            (DenseProj::Qkv, qkv_rows, 0, qkv_eff, qkv_off),
+            (DenseProj::DeltaGate, gate_rows, qkv_rows * rank, gate_eff, gate_off),
+        ] {
+            let r = rec(proj, rows, b_off, eff_rank, a_off);
+            let (a_gpu, b_gpu) = r.factors_gpu(&loras).unwrap();
+            // The GPU A is the shared full A: the upload caches one full A per (adapter, source) so both fused halves
+            // read the same buffer; the row offset is applied at kernel-launch time in apply_lora_dense, not here.
+            assert_eq!(a_gpu, &a[..], "{proj:?}: GPU A is the shared full A");
+            // The offset view the kernel reads: rows a_off..a_off + eff_rank of the full A.
+            let a_view: Vec<f32> = a[a_off * in_dim..a_off * in_dim + eff_rank * in_dim].to_vec();
+            // The GPU B is packed: out_dim rows of eff_rank active columns, taken from the parent's columns a_off..end.
+            let b_packed: Vec<f32> = (0..rows)
+                .flat_map(|o| b[(b_off / rank + o) * rank + a_off..(b_off / rank + o) * rank + a_off + eff_rank].to_vec())
+                .collect();
+            assert_eq!(b_gpu.as_ref(), &b_packed[..], "{proj:?}: GPU B is the packed active columns");
+            // The compacted delta equals the full-rank delta over the half's rows.
+            let h_gpu: Vec<f32> = (0..eff_rank).map(|r2| a_view[r2 * in_dim..(r2 + 1) * in_dim].iter().zip(&x).map(|(p, q)| p * q).sum()).collect();
+            let base_row = b_off / rank;
+            for o in 0..rows {
+                let got: f32 = (0..eff_rank).map(|r2| b_gpu.as_ref()[o * eff_rank + r2] * h_gpu[r2]).sum();
+                let want: f32 = (0..rank).map(|r2| b[(base_row + o) * rank + r2] * h_full[r2]).sum();
+                assert!((got - want).abs() < 1e-5, "{proj:?} half row {o}: compacted {got} vs full {want}");
+            }
+        }
+        // A fully populated half (every column active) is not compacted: eff_rank == rank, a_off == 0.
+        let b_full = vec![0.5f32; out_dim * rank];
+        assert_eq!(compact_range(&b_full, 0, qkv_rows, rank), Some((0, rank)), "full B has no proper subset");
+        // An all-zero half is not compacted either.
+        assert_eq!(compact_range(&vec![0.0f32; out_dim * rank], 0, qkv_rows, rank), None, "zero B has no active range");
+    }
+}

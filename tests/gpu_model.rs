@@ -1603,6 +1603,48 @@ fn gpu_lora_matches_cpu_reference() {
     }
 }
 
+/// Scale=0 parity: a LoRA with scale=0 must produce the same logits as running without LoRA.
+#[test]
+fn lora_scale_zero_parity() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") }
+    let Some(p) = common::model_path() else { return };
+    let g = Gguf::open(&p).unwrap();
+    let m = Model::load(&g).unwrap();
+    let c = &m.cfg;
+    let Some(name) = (0..c.n_layer).rev().map(|i| format!("blk.{i}.attn_q.weight")).find(|n| m.w.get(n).is_ok()) else {
+        eprintln!("SKIP: no attention target");
+        return;
+    };
+    // LoRA with scale=0: sa=0.0, sb=0.0 means the adapter has no effect
+    let lp = lora_file(&[(name, c.n_head * c.head_dim, c.n_embd, 1)], 4, 0.0, 0.0);
+    let ml = Model::load_with_lora(&g, &[(lp.to_str().unwrap().to_string(), 1.0)]);
+    std::fs::remove_file(&lp).ok();
+    let ml = ml.unwrap();
+    let tok = Tokenizer::from_gguf(&g).unwrap();
+    let ids = tok.encode("Rust is a multi-paradigm, general-purpose programming language that emphasizes performance, type \
+                          safety, and concurrency. It enforces memory safety without a garbage collector.").unwrap();
+    assert!(ids.len() > 32, "{} tokens", ids.len());
+    let cpu = |m: &Model| { let mut st = State::new(&m.cfg); let mut l = vec![]; for &t in &ids { l = m.step(&mut st, t); } l };
+    let (cb, cl) = (cpu(&m), cpu(&ml));
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+    let effect = diff(&cb, &cl);
+    eprintln!("CPU scale=0 LoRA effect max |dlogit| {effect:.4}");
+    assert!(effect < 0.01, "scale=0 LoRA must have no effect: {effect}");
+    for (bk, gpu) in common::backends() {
+        let mut gm = GpuModel::load(&ml, gpu, 256, 16, usize::MAX / 2, 0).unwrap();
+        gm.adapt_every = 0;
+        let mut dec = vec![];
+        for &t in &ids { dec = gm.step(t).unwrap(); }
+        gm.reset().unwrap();
+        let pre = gm.prefill(&ids).unwrap();
+        let (eb, el) = (diff(&cb, &dec), diff(&cl, &pre));
+        eprintln!("{bk}: scale=0 decode error {el:.4}, prefill error {eb:.4}");
+        assert!(el < 0.01, "{bk}: scale=0 decode must match no-LoRA: {el}");
+        assert!(eb < 0.01, "{bk}: scale=0 prefill must match no-LoRA: {eb}");
+    }
+}
+
 /// STRATA_QWEN4_DFLASH2 points to the converted companion GGUF.
 #[test]
 fn qwen4_dflash2_matches_greedy() {

@@ -1653,6 +1653,185 @@ mod tests {
         adapter_file(tag, "blk.0.ffn_down_exps.weight", 4, 2, 3, &a, &w)
     }
 
+    /// The plan decides every path: eligible pairs run at run time on the GPU or the fast CPU path, everything else
+    /// bakes; the byte rule, the expert exclusion and scale-zero entries follow the review.
+    #[test]
+    fn lora_plan_classifier() {
+        use crate::lora_plan::Disposition;
+        let path = std::env::temp_dir().join(format!("strata_dense_targets_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+
+        // Create adapters for all 7 dense targets at rank 8
+        let rank = 8;
+        let in_dim = 64;
+        let out_dim = 64;
+        let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.03).collect();
+
+        let targets = [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ];
+
+        // Create separate adapters for each target and load them all
+        let mut adapter_paths = Vec::new();
+        let mut specs = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            let tag = format!("dense_target_{}", i);
+            let adapter_path = adapter_file(&tag, target, in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+            adapter_paths.push(adapter_path.clone());
+            specs.push((adapter_path.display().to_string(), 1.0));
+        }
+
+        // GPU-eligible load: the 7 eligible pairs stay unbaked and run at run time.
+        let model = Model::load_with_matvec(&g, None, &specs, false, true).unwrap();
+        let n_runtime = |m: &Model| m.lora_plan.iter().filter(|r| r.disp == Disposition::Runtime).count();
+        let n_baked = |m: &Model| m.lora_plan.iter().filter(|r| r.disp == Disposition::Baked).count();
+        assert_eq!(n_runtime(&model), 7, "expected 7 runtime records, got {}", n_runtime(&model));
+        assert!(model.w.lora_baked.is_empty(), "eligible pairs must not bake");
+        assert_eq!(model.lora_rt.len(), 7, "the CPU fallback must still apply every delta");
+        for rec in &model.lora_plan {
+            let proj = if rec.source.ends_with(".attn_q.weight") { DenseProj::Q }
+                else if rec.source.ends_with(".attn_k.weight") { DenseProj::K }
+                else if rec.source.ends_with(".attn_v.weight") { DenseProj::V }
+                else if rec.source.ends_with(".attn_output.weight") { DenseProj::O }
+                else if rec.source.ends_with(".ffn_gate.weight") { DenseProj::Gate }
+                else if rec.source.ends_with(".ffn_up.weight") { DenseProj::Up }
+                else if rec.source.ends_with(".ffn_down.weight") { DenseProj::Down }
+                else { panic!("unexpected target {}", rec.source) };
+            assert_eq!(rec.proj, Some(proj), "wrong DenseProj for {}", rec.source);
+            assert_eq!(rec.rank, rank);
+            assert_eq!(rec.in_dim, in_dim);
+            assert_eq!(rec.out_dim, out_dim);
+            assert_eq!(rec.mult, 1.0 * 2.0 / rank as f32);  // scale=1.0, alpha=2.0
+            assert_eq!(rec.base_ptr, Some(model.w.get(&rec.source).unwrap().data.as_ptr() as usize));
+        }
+
+        // The fast CPU path runs every delta at run time and bakes nothing.
+        let fast = Model::load_with_matvec(&g, None, &specs, true, false).unwrap();
+        assert_eq!(n_runtime(&fast), 7);
+        assert!(fast.w.lora_baked.is_empty());
+        // The pure reference bakes everything.
+        let pure = Model::load_with_matvec(&g, None, &specs, false, false).unwrap();
+        assert_eq!(n_baked(&pure), 7);
+        assert_eq!(pure.w.lora_baked.len(), 7);
+        assert_eq!(n_runtime(&pure), 0);
+
+        // Expert targets stay out of the dense plan entirely.
+        let expert_target = "blk.0.ffn_down_exps.weight";
+        let expert_rank = 128;
+        let expert_a: Vec<f32> = (0..expert_rank * in_dim).map(|i| i as f32 * 0.001).collect();
+        let expert_b: Vec<f32> = (0..out_dim * expert_rank).map(|i| i as f32 * 0.001).collect();
+        let expert_adapter = adapter_file("expert_test", expert_target, in_dim as u64, expert_rank as u64, out_dim as u64, &expert_a, &expert_b);
+        let spec2 = [(expert_adapter.display().to_string(), 1.0)];
+        let model2 = Model::load_with_matvec(&g, None, &spec2, false, true).unwrap();
+        assert!(model2.lora_plan.is_empty(), "expert target should not be in the dense plan");
+        std::fs::remove_file(&expert_adapter).ok();
+
+        // Byte rule on a 64x64 target: rank 8 factors are 2x+ under the dense F32 (runtime), rank 16 are not
+        // (bake on the GPU path, run time on the fast CPU path).
+        for (rank, runtime) in [(8, true), (16, false)] {
+            let a: Vec<f32> = (0..rank * in_dim).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+            let b: Vec<f32> = (0..out_dim * rank).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.03).collect();
+            let adapter = adapter_file(&format!("byte_rank_{rank}"), "blk.0.attn_q.weight", in_dim as u64, rank as u64, out_dim as u64, &a, &b);
+            let spec = [(adapter.display().to_string(), 1.0)];
+            let gpu = Model::load_with_matvec(&g, None, &spec, false, true).unwrap();
+            assert_eq!(n_runtime(&gpu), usize::from(runtime), "rank {rank} byte rule on the GPU path");
+            assert_eq!(n_baked(&gpu), usize::from(!runtime));
+            let cpu = Model::load_with_matvec(&g, None, &spec, true, false).unwrap();
+            assert_eq!(n_runtime(&cpu), 1, "rank {rank} on the fast CPU path");
+            std::fs::remove_file(&adapter).ok();
+        }
+
+        std::fs::remove_file(&path).ok();
+        for p in adapter_paths {
+            std::fs::remove_file(&p).ok();
+        }
+    }
+
+    /// Two eligible adapters on one matrix both contribute (no first-adapter-wins), in both load orders, and a
+    /// scale-zero adapter applies nothing at all.
+    #[test]
+    fn lora_multi_adapter_contributes_once_each() {
+        let path = std::env::temp_dir().join(format!("strata_multi_lora_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let (rank, in_dim, out_dim) = (8usize, 64usize, 64usize);
+        let factors = |seed: usize| {
+            let a: Vec<f32> = (0..rank * in_dim).map(|i| (((i * 7 + seed * 3) % 13) as f32 - 6.0) * 0.05).collect();
+            let b: Vec<f32> = (0..out_dim * rank).map(|i| (((i * 5 + seed * 7) % 11) as f32 - 5.0) * 0.03).collect();
+            (a, b)
+        };
+        let (a1, b1) = factors(1);
+        let (a2, b2) = factors(2);
+        let ad1 = adapter_file("multi_1", "blk.0.attn_q.weight", in_dim as u64, rank as u64, out_dim as u64, &a1, &b1);
+        let ad2 = adapter_file("multi_2", "blk.0.attn_q.weight", in_dim as u64, rank as u64, out_dim as u64, &a2, &b2);
+        let spec1 = (ad1.display().to_string(), 1.0f32);
+        let spec2 = (ad2.display().to_string(), 1.0f32);
+        let plain = Model::load_with_matvec(&g, None, &[], false, false).unwrap();
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
+        let t = plain.t(0, "attn_q.weight");
+        let base = plain.mv(&t, &x);
+        // Independent reference: W x + m B1 (A1 x) + m B2 (A2 x), m = alpha / rank = 2 / rank.
+        let delta = |a: &[f32], b: &[f32], r: usize| -> Vec<f32> {
+            let mut h = vec![0f32; r];
+            for i in 0..r {
+                h[i] = a[i * in_dim..(i + 1) * in_dim].iter().zip(&x).map(|(av, xv)| av * xv).sum();
+            }
+            let mut y = vec![0f32; out_dim];
+            for o in 0..out_dim {
+                for i in 0..r { y[o] += (2.0 / r as f32) * b[o * r + i] * h[i]; }
+            }
+            y
+        };
+        let (d1, d2) = (delta(&a1, &b1, rank), delta(&a2, &b2, rank));
+        let want: Vec<f32> = base.iter().zip(&d1).zip(&d2).map(|((bw, &d1), &d2)| bw + d1 + d2).collect();
+        let close = |got: &[f32]| got.iter().zip(&want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max) < 1e-4;
+        // Both orders: two runtime records on the one base tensor, and the mv adds both deltas.
+        for specs in [vec![spec1.clone(), spec2.clone()], vec![spec2.clone(), spec1.clone()]] {
+            let m = Model::load_with_matvec(&g, None, &specs, false, true).unwrap();
+            assert_eq!(m.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime).count(), 2);
+            assert!(m.w.lora_baked.is_empty());
+            let got = m.mv(&m.t(0, "attn_q.weight"), &x);
+            assert!(close(&got), "both adapters must contribute: {got:?} vs {want:?}");
+        }
+        // Mixed runtime/baked on one tensor, both orders: the rank-8 pair routes to the runtime, the rank-32 pair
+        // bakes into an F32 base copy. Baking replaces the tensor, so the runtime record must follow the new
+        // address; `mv` then adds base + both deltas exactly once.
+        let (a3, b3): (Vec<f32>, Vec<f32>) = (0..32 * in_dim).map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.05)
+            .zip((0..out_dim * 32).map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.03)).unzip();
+        let ad3 = adapter_file("multi_3", "blk.0.attn_q.weight", in_dim as u64, 32, out_dim as u64, &a3, &b3);
+        let spec3 = (ad3.display().to_string(), 1.0f32);
+        let d3 = delta(&a3, &b3, 32);
+        let want_mixed: Vec<f32> = base.iter().zip(&d1).zip(&d3).map(|((bw, &d1), &d3)| bw + d1 + d3).collect();
+        for specs in [vec![spec1.clone(), spec3.clone()], vec![spec3.clone(), spec1.clone()]] {
+            let m = Model::load_with_matvec(&g, None, &specs, false, true).unwrap();
+            assert_eq!(m.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime).count(), 1,
+                "only the rank-8 pair is eligible");
+            assert_eq!(m.w.lora_baked.len(), 1, "the rank-32 pair bakes its base");
+            assert_eq!(m.lora_rt.len(), 1, "the runtime delta survives the bake");
+            let got = m.mv(&m.t(0, "attn_q.weight"), &x);
+            assert!(got.iter().zip(&want_mixed).all(|(g, w)| (g - w).abs() < 1e-4),
+                "mixed adapters must each contribute once: {got:?} vs {want_mixed:?}");
+        }
+        // A zero-scale adapter is excluded everywhere: the mv equals the no-adapter one.
+        let (a0, b0) = factors(3);
+        let ad0 = adapter_file("multi_0", "blk.0.attn_q.weight", in_dim as u64, rank as u64, out_dim as u64, &a0, &b0);
+        let zero = Model::load_with_matvec(&g, None, &[(ad0.display().to_string(), 0.0)], false, true).unwrap();
+        assert_eq!(zero.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Scale0).count(), 1);
+        assert!(zero.w.lora_baked.is_empty() && zero.lora_rt.is_empty());
+        let got = zero.mv(&zero.t(0, "attn_q.weight"), &x);
+        assert!(got.iter().zip(&base).all(|(g, b)| g == b), "scale 0 must not move the product");
+        std::fs::remove_file(&path).ok();
+        for p in [&ad1, &ad2, &ad3, &ad0] { std::fs::remove_file(p).ok(); }
+    }
+
     fn adapter_file(tag: &str, target: &str, in_dim: u64, rank: u64, out_dim: u64, a: &[f32], w: &[f32]) -> std::path::PathBuf {
         let (mut b, mut off) = (Vec::new(), 0u64);
         b.extend(b"GGUF");

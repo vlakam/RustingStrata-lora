@@ -6462,6 +6462,202 @@ mod tests {
             gm.reset().unwrap();
         });
     }
+
+    /// A run-time LoRA on every dense projection of the tiny qwen3 (F32 factors, llama.cpp names, `alpha` = rank so
+    /// the multiplier is 1): for each `(name, in, out)` write `<target>.lora_a` [in, rank] and `.lora_b` [rank, out]
+    /// with small random values.
+    fn write_tiny_lora(path: &std::path::Path, targets: &[(&str, usize, usize)], rank: usize) {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0 };
+        let s = |b: &mut Vec<u8>, v: &str| { b.extend((v.len() as u64).to_le_bytes()); b.extend(v.as_bytes()); };
+        let (mut b, mut data, mut off) = (Vec::new(), Vec::new(), 0u64);
+        b.extend(b"GGUF");
+        b.extend(3u32.to_le_bytes());
+        b.extend((2 * targets.len() as u64).to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        s(&mut b, "adapter.lora.alpha");
+        b.extend(6u32.to_le_bytes());
+        b.extend((rank as f32).to_le_bytes());
+        for (name, in_dim, out_dim) in targets {
+            for (suf, dims, sc) in [("lora_a", [*in_dim, rank], 0.5f32), ("lora_b", [rank, *out_dim], 2.0)] {
+                s(&mut b, &format!("blk.0.{name}.weight.{suf}"));
+                b.extend(2u32.to_le_bytes());
+                for d in dims { b.extend((d as u64).to_le_bytes()); }
+                b.extend(0u32.to_le_bytes());
+                b.extend(off.to_le_bytes());
+                for _ in 0..dims[0] * dims[1] { data.extend((rnd() * sc).to_le_bytes()); }
+                while data.len() % 32 != 0 { data.push(0); }
+                off = data.len() as u64;
+            }
+        }
+        while b.len() % 32 != 0 { b.push(0); }
+        b.extend(data);
+        std::fs::write(path, &b).unwrap();
+    }
+
+    /// Decode and chunked prefill add exactly the delta the CPU reference adds, at ranks on both sides of the fused
+    /// kernel's limit (8, 32, 33, 200), chunk sizes that cross it (4, 5, 16, 17 and none), and on a fixture with a
+    /// zeroed gate: a delta on the wrong half of the SwiGLU product cannot hide behind an active base gate. The
+    /// GPU model loads with runtime eligibility, so the parity above proves the runtime kernels, not a baked copy.
+    #[test]
+    fn dense_lora_runtime_matches_cpu_reference() {
+        let dir = std::env::temp_dir().join(format!("strata_lora_place_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()));
+        let sub = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| p - q).collect::<Vec<f32>>();
+        // (zeroed gate, rank, prefill chunk: 0 = no chunking, n_embd, n_ff, runtime pairs); 17 ids give chunk
+        // batches of 4, 5, 16+1 and 17 rows. The byte rule is per target, so 512-wide attention and a 2048-wide
+        // feed-forward route ranks 8..200 to the runtime; the 64-wide case is the negative control where every
+        // pair bakes instead.
+        for (zero_gate, rank, chunk, n_embd, n_ff, runtime) in [(false, 8, 16, 512, 2048, 7), (true, 8, 5, 512, 2048, 6),
+                                                         (false, 33, 16, 512, 2048, 7), (true, 200, 0, 512, 2048, 2),
+                                                         (false, 8, 4, 512, 2048, 7), (false, 32, 5, 512, 2048, 7),
+                                                         (true, 200, 17, 512, 2048, 2), (false, 32, 0, 64, 64, 0)] {
+            let tag = format!("{}_{rank}_{chunk}_{n_embd}_{n_ff}", zero_gate as u8);
+            let path = dir.join(format!("tiny_{tag}.gguf"));
+            crate::testutil::make_qwen3_ff(&path, 0, zero_gate, n_ff, n_embd);
+            let g = Gguf::open(&path).unwrap();
+            let m = Model::load(&g).unwrap();
+            let lp = dir.join(format!("lora_{tag}.gguf"));
+            // The zero-gate fixture takes an up-only adapter: a gate delta could otherwise restore the zeroed gate.
+            let (e, f) = (n_embd, n_ff);
+            let targets: Vec<(&str, usize, usize)> = if zero_gate {
+                vec![("attn_q", e, e), ("attn_k", e, e), ("attn_v", e, e), ("attn_output", e, e),
+                     ("ffn_up", e, f), ("ffn_down", f, e)]
+            } else {
+                vec![("attn_q", e, e), ("attn_k", e, e), ("attn_v", e, e), ("attn_output", e, e),
+                     ("ffn_gate", e, f), ("ffn_up", e, f), ("ffn_down", f, e)]
+            };
+            write_tiny_lora(&lp, &targets, rank);
+            let spec = (lp.to_str().unwrap().to_string(), 1.0);
+            // The CPU reference bakes every delta; the GPU load keeps the base weights and runs the deltas.
+            let ml = Model::load_with_lora(&g, &[spec.clone()]).unwrap();
+            let mr = Model::load_with_matvec(&g, None, &[spec], false, true).unwrap();
+            let n_runtime = mr.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime).count();
+            assert_eq!(n_runtime, runtime, "{tag}: the byte rule must route {runtime} pairs to the runtime");
+            assert_eq!(mr.w.lora_baked.len(), targets.len() - runtime, "{tag}: baked pairs must bake their base");
+            assert!(mr.w.lora_baked.iter().all(|n| !mr.lora_plan.iter().any(|r| r.disp == crate::lora_plan::Disposition::Runtime && r.source == *n)),
+                "{tag}: no baked pair may also carry a runtime delta");
+            let ids: Vec<u32> = (1..=17).collect();
+            let cpu = |m: &Model| {
+                let mut st = crate::model::State::new(&m.cfg);
+                let mut l = vec![];
+                for &t in &ids { l = m.step(&mut st, t); }
+                l
+            };
+            let (cb, cl) = (cpu(&m), cpu(&ml));
+            let effect = diff(&cb, &cl);
+            assert!(effect > 0.05, "{tag}: the adapter must change the logits: {effect}");
+            match (crate::backend::open(None, 0), crate::backend::open(None, 0)) {
+                (Ok(bk1), Ok(bk2)) if bk2.has_lora_dense() => {
+                    let run = |m: &Model, bk: Box<dyn crate::backend::Backend>| -> (Vec<f32>, Vec<f32>, u64, u64) {
+                        let mut gm = GpuModel::load(m, bk, 64, chunk, usize::MAX / 2, 0).unwrap();
+                        gm.adapt_every = 0;
+                        gm.short = 0;
+                        let h0 = gm.lora_hooks.load(std::sync::atomic::Ordering::Relaxed);
+                        let mut dec = vec![];
+                        for &t in &ids { dec = gm.step(t).unwrap(); }
+                        let h1 = gm.lora_hooks.load(std::sync::atomic::Ordering::Relaxed);
+                        gm.reset().unwrap();
+                        let pre = gm.prefill(&ids).unwrap();
+                        let h2 = gm.lora_hooks.load(std::sync::atomic::Ordering::Relaxed);
+                        (dec, pre, h1 - h0, h2 - h1)
+                    };
+                    let (bdec, bpre, _, _) = run(&m, bk1);
+                    let (dec, pre, hd, hp) = run(&mr, bk2);
+                    assert!(runtime == 0 || hd > 0 || hp > 0, "{tag}: the runtime hooks must launch kernels");
+                    for (what, got, base, want, bbase) in [("decode", &dec, &bdec, &cl, &cb), ("prefill", &pre, &bpre, &cl, &cb)] {
+                        let (eb, el, ed) = (diff(base, bbase), diff(got, want), diff(&sub(got, base), &sub(want, bbase)));
+                        eprintln!("{tag}, {what}: base error {eb:.4}, LoRA error {el:.4}, delta error {ed:.4}");
+                        assert!(el <= 1.5 * eb + 0.05 * effect, "{tag} {what}: LoRA error {el} against {eb} without");
+                        assert!(ed < 0.35 * effect, "{tag} {what}: delta off by {ed}, effect {effect}");
+                    }
+                }
+                (Ok(_), Ok(_)) => eprintln!("SKIP {tag}: backend lacks the dense LoRA kernels"),
+                _ => eprintln!("SKIP {tag}: no GPU backend"),
+            }
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_file(&lp).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The verification GEMM path (`STRATA_VERIFY_GEMM=5`) with chunking disabled: one 5-row batch takes the GEMM
+    /// schedule and the dense deltas still land exactly where the CPU reference puts them. The GPU model loads with
+    /// runtime eligibility, so the parity above proves the runtime kernels, not a baked copy.
+    #[test]
+    fn dense_lora_verify_gemm_five_rows() {
+        let dir = std::env::temp_dir().join(format!("strata_lora_vg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        crate::testutil::make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let m = Model::load(&g).unwrap();
+        let lp = dir.join("lora.gguf");
+        let targets: Vec<(&str, usize, usize)> = vec![("attn_q", 64, 64), ("attn_k", 64, 64), ("attn_v", 64, 64),
+                                                      ("attn_output", 64, 64), ("ffn_gate", 64, 64),
+                                                      ("ffn_up", 64, 64), ("ffn_down", 64, 64)];
+        write_tiny_lora(&lp, &targets, 8);
+        let spec = (lp.to_str().unwrap().to_string(), 1.0);
+        let ml = Model::load_with_lora(&g, &[spec.clone()]).unwrap();
+        let mr = Model::load_with_matvec(&g, None, &[spec], false, true).unwrap();
+        assert_eq!(mr.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime).count(), 7);
+        let ids: Vec<u32> = (1..=5).collect();
+        let diff = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len(), "diff: length mismatch");
+            a.iter().zip(b).fold(0f32, |x, (p, q)| x.max((p - q).abs()))
+        };
+        let sub = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len(), "sub: length mismatch");
+            a.iter().zip(b).map(|(p, q)| p - q).collect::<Vec<f32>>()
+        };
+        let cpu = |m: &Model| {
+            let mut st = crate::model::State::new(&m.cfg);
+            ids.iter()
+                .flat_map(|&t| m.step(&mut st, t))
+                .collect::<Vec<f32>>()
+        };
+        let (cb, cl) = (cpu(&m), cpu(&ml));
+        let expected = ids.len() * m.cfg.n_vocab;
+        for v in [&cb, &cl] {
+            assert_eq!(v.len(), expected);
+            assert!(v.iter().all(|x| x.is_finite()));
+        }
+        let effect = diff(&cb, &cl);
+        assert!(effect > 0.05, "the adapter must change the logits: {effect}");
+        match (crate::backend::open(None, 0), crate::backend::open(None, 0)) {
+            (Ok(bk1), Ok(bk2)) if bk2.has_lora_dense() => {
+                unsafe { std::env::set_var("STRATA_VERIFY_GEMM", "5") };
+                // verify() runs one genuine 5-row forward; chunking stays off so the whole batch takes the GEMM pass.
+                let run = |m: &Model, bk: Box<dyn crate::backend::Backend>| -> (Vec<f32>, u64) {
+                    let mut gm = GpuModel::load(m, bk, 64, 0, usize::MAX / 2, 0).unwrap();
+                    gm.adapt_every = 0;
+                    gm.short = 0;
+                    let h0 = gm.lora_hooks.load(std::sync::atomic::Ordering::Relaxed);
+                    let rows = gm.verify(&ids).unwrap();
+                    (rows.concat(), gm.lora_hooks.load(std::sync::atomic::Ordering::Relaxed) - h0)
+                };
+                let (base, hb) = run(&m, bk1);
+                let (got, hr) = run(&mr, bk2);
+                unsafe { std::env::remove_var("STRATA_VERIFY_GEMM") };
+                assert!(hr > 0 || hb > 0, "the runtime hooks must launch kernels");
+                assert_eq!(hb, 0, "the base model carries no adapter");
+                for v in [&base, &got] {
+                    assert_eq!(v.len(), expected);
+                    assert!(v.iter().all(|x| x.is_finite()));
+                }
+                let (eb, el, ed) = (diff(&base, &cb), diff(&got, &cl), diff(&sub(&got, &base), &sub(&cl, &cb)));
+                eprintln!("verify_gemm: base error {eb:.4}, LoRA error {el:.4}, delta error {ed:.4}");
+                assert!(el <= 1.5 * eb + 0.05 * effect);
+                assert!(ed < 0.35 * effect, "delta off by {ed}, effect {effect}");
+            }
+            (Ok(_), Ok(_)) => eprintln!("SKIP: backend lacks the dense LoRA kernels"),
+            _ => eprintln!("SKIP: no GPU backend"),
+        }
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&lp).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// `STRATA_KV_HOST=N`: the KV cache of the attention layers from block N on lives in host RAM (mapped pinned
