@@ -908,6 +908,22 @@ pub trait Backend: Send {
         anyhow::bail!("{}: lora_rows not implemented", self.name())
     }
 
+    /// Whether `lora_dense_*` runs here (CUDA); elsewhere the model adds the dense LoRA deltas on the host.
+    fn has_lora_dense(&self) -> bool { false }
+    /// Fused dense LoRA decode for small M (rows <= 4): y += mult * B @ (A @ x), where A is [rank, in_dim],
+    /// B is [out_dim, rank], x is [rows, in_dim], y is [rows, out_dim].
+    /// Single CTA per row: cooperatively computes h = A @ x in shared memory, then applies B @ h.
+    fn lora_dense_decode(&self, _a: u64, _b: u64, _rank: usize, _in_dim: usize, _out_dim: usize,
+                         _x: u64, _rows: usize, _mult: f32, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_dense_decode not implemented", self.name())
+    }
+    /// Two-step dense LoRA for prefill: first y += mult * tmp @ B^T where tmp = x @ A^T. A is [rank, in_dim],
+    /// B is [out_dim, rank], x is [rows, in_dim], tmp is [rows, rank], y is [rows, out_dim].
+    fn lora_dense_prefill(&self, _a: u64, _b: u64, _rank: usize, _in_dim: usize, _out_dim: usize,
+                          _x: u64, _rows: usize, _mult: f32, _tmp: u64, _y: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: lora_dense_prefill not implemented", self.name())
+    }
+
     /// Whether `moe_prefetch` does anything here (CUDA: yes; Vulkan: no kernel, the knob is ignored).
     fn moe_prefetch_supported(&self) -> bool { false }
 

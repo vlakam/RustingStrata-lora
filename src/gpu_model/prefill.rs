@@ -125,15 +125,20 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
     let q = c.n_head * c.head_dim;
     let hd = c.hc_n.max(1) * ne;
-    let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
+    // x (hc_n streams a token) at 0, then h; every region below starts on a 16-byte (4 x f32) boundary so the
+    // GEMMs' float4 loads stay aligned even for an odd `chunk` (alignment padding is folded into `total`).
+    let h = (hd * chunk).next_multiple_of(4);
+    let base = (h + ne * chunk).next_multiple_of(4);
     let mut at = base;
-    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
     let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
     let mix_end = at;
     at = base;
-    let mut take = |n: usize| { let o = at; at += n * chunk; o };
+    let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
     let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
-    let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
+    // The dense FFN up delta writes `n_ff` rows into `ye`, and the shared FFN into `shy`; size both for the
+    // wider product so a full chunk stays inside the slab.
+    let (ye, shg, shy, sg) = (take((k * ne).max(c.n_ff)), take(c.n_ff_shexp), take(ne.max(c.n_ff_shexp)), take(1));
     let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
     let mut total = at.max(mix_end);
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
@@ -142,19 +147,19 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
     if c.hc_n > 0 {
         at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
         (xn, lo, hg, pk, pq, pg, pn, pv) = (take(hd), take(c.hc_rank), take(hd), take(hd), take(hd), take(hd), take(hd), take(ne));
         at = at.max(total);
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
         total = at;
     } else if c.mhc_streams > 0 {
         let md = c.mhc_streams * ne;
         at = base;
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
         xn = take(md);
         at = at.max(total);
-        let mut take = |n: usize| { let o = at; at += n * chunk; o };
+        let mut take = |n: usize| { at = at.next_multiple_of(4); let o = at; at += n * chunk; o };
         (hg, mix, mo) = (take(md), take(ne), take(ne));
         total = at;
     }
@@ -961,6 +966,8 @@ impl GpuModel<'_> {
                         v
                     };
                     g.gemm_dense(qkv, t, hm, ne, at(l.a), channels, bf)?;
+                    // The fused QKV delta lands before the conv reads the qkv output.
+                    self.apply_lora_dense(il, crate::model::DenseProj::Qkv, hm, at(l.a), ne, channels, t)?;
                     // The qkv GEMM above already quantized `h`; when it did not (IQ2_XS, or a shape the int8 GEMM
                     // skips), prepare it now so beta, alpha and the gate can all reuse one copy.
                     if dense.is_none() { g.prequant_gemm_x(gate, t, h, ne)?; }
@@ -978,6 +985,9 @@ impl GpuModel<'_> {
                         g.l2_norm(at(l.c), dk, 2 * nk, channels, t * 2 * nk, eps)?;
                         g.gemm_dense(alpha, t, h, ne, eg, nv, SAME_X | bf)
                     })?;
+                    // The split beta/alpha deltas land on their own outputs once the batch has joined.
+                    self.apply_lora_dense(il, crate::model::DenseProj::SsmBeta, h, eb, ne, nv, t)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::SsmAlpha, h, eg, ne, nv, t)?;
                     g.ssm_gates(eb, eg, dt_bias.ptr, a.ptr, t * nv, nv)?;
                     probe(&mut tr, "qkv", &pf.slab, at(l.a), channels, t)?;
                     probe(&mut tr, "conv", &pf.slab, at(l.c), channels, t)?;
@@ -1006,9 +1016,13 @@ impl GpuModel<'_> {
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
                     probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
+                    // The DeltaNet gate delta lands before norm_gate reads z.
+                    self.apply_lora_dense(il, crate::model::DenseProj::DeltaGate, hm, at(l.b), ne, c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
-                    g.gemm_dense(out, t, rot(at(l.d), c.ssm_d_inner, perm, t)?, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    let oin = rot(at(l.d), c.ssm_d_inner, perm, t)?;
+                    g.gemm_dense(out, t, oin, c.ssm_d_inner, mx, ne, mact | bf)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::Ssm, oin, mx, c.ssm_d_inner, ne, t)?;
                     pp.mark(&**g, pf_prof::DELTA)?;
                 }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
@@ -1036,13 +1050,19 @@ impl GpuModel<'_> {
                     let bt = self.bt.as_ref().unwrap();
                     let kvt = bt.kvt.addr() + (8 * (il - self.first) * 2 * bt.rows) as u64;
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, BATCHED)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::Q, hm, at(l.a), ne, nh * qs, t)?;
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | BATCHED)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::K, hm, kraw, ne, kv, t)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | BATCHED)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::V, hm, vv, ne, kv, t)?;
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
                     g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
-                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
+                    let oin = rot(at(l.d), nh * hd, 0, t)?;
+                    g.gemm_dense(o, t, oin, nh * hd, mx, ne, mact | BATCHED)?;
+                    // ΔO lands on the same input the O projection reads.
+                    self.apply_lora_dense(il, crate::model::DenseProj::O, oin, mx, nh * hd, ne, t)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
@@ -1053,10 +1073,13 @@ impl GpuModel<'_> {
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::Q, hm, at(l.a), ne, nh * qs, t)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::K, hm, kraw, ne, kv, t)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::V, hm, vv, ne, kv, t)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
@@ -1122,7 +1145,10 @@ impl GpuModel<'_> {
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
-                    g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
+                    let oin = rot(at(l.d), nh * hd, 0, t)?;
+                    g.gemm_dense(o, t, oin, nh * hd, mx, ne, mact)?;
+                    // ΔO lands on the same input the O projection reads.
+                    self.apply_lora_dense(il, crate::model::DenseProj::O, oin, mx, nh * hd, ne, t)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
             }
@@ -1155,11 +1181,23 @@ impl GpuModel<'_> {
             match &ly.ffn {
                 Ffn::Dense { gate, up, down } => {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
-                    g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::Gate, hm, at(l.ge), ne, c.n_ff, t)?;
+                    // The fused act=1 GEMM forms the SwiGLU product in `ge`: with a Δup attached the delta has to land
+                    // on `up` before the product, so the outputs stay apart. The `ye` region is free until the down
+                    // GEMM (expert rows start after the router; the shared expert is absent here).
+                    if self.has_lora_proj(il, crate::model::DenseProj::Up) {
+                        g.gemm_dense(up, t, hm, ne, at(l.ye), c.n_ff, SAME_X | bf)?;
+                        self.apply_lora_dense(il, crate::model::DenseProj::Up, hm, at(l.ye), ne, c.n_ff, t)?;
+                        g.swiglu(at(l.ge), at(l.ye), c.n_ff * t)?;
+                    } else {
+                        g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
+                    }
                     probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
                     if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                     if let Some((mk, _, mhc_f)) = &ly.mhc {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
+                        // Δdown lands before hc_write consumes the down output.
+                        self.apply_lora_dense(il, crate::model::DenseProj::Down, at(l.ge), at(l.mo), c.n_ff, ne, t)?;
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
                         let code_f = 0x100 | leave_bit | c.mhc_streams | (mhc_f.out_dim << 16);
                         g.hc_write(at(l.hg), at(l.mo), mhc_f.buf.addr(), ne, code_f, t, false)?;
@@ -1168,6 +1206,7 @@ impl GpuModel<'_> {
                         }
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
+                        self.apply_lora_dense(il, crate::model::DenseProj::Down, at(l.ge), x, c.n_ff, ne, t)?;
                     }
                 }
                 Ffn::Moe { router, shared, bias } => {
@@ -1190,7 +1229,17 @@ impl GpuModel<'_> {
                     let (sh, sg) = match shared {
                         Some(s) => {
                             g.gemm_dense(&s.gate, t, h, ne, at(l.shg), c.n_ff_shexp, SAME_X | bf)?;
-                            g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
+                            self.apply_lora_dense(il, crate::model::DenseProj::Gate, h, at(l.shg), ne, c.n_ff_shexp, t)?;
+                            // The fused act=1 GEMM forms silu(gate) * up in `shg`: with a Δup attached the delta has
+                            // to land on `up` before the product, so the outputs stay apart. The `shy` region is free
+                            // until the shared down GEMM below.
+                            if self.has_lora_proj(il, crate::model::DenseProj::Up) {
+                                g.gemm_dense(&s.up, t, h, ne, at(l.shy), c.n_ff_shexp, SAME_X | bf)?;
+                                self.apply_lora_dense(il, crate::model::DenseProj::Up, h, at(l.shy), ne, c.n_ff_shexp, t)?;
+                                g.swiglu(at(l.shg), at(l.shy), c.n_ff_shexp * t)?;
+                            } else {
+                                g.gemm_dense(&s.up, t, h, ne, at(l.shg), c.n_ff_shexp, 1 | SAME_X | bf)?;
+                            }
                             (at(l.shy), if s.gate_inp.is_some() { at(l.sg) } else { 0 })
                         }
                         None => (0, 0),
@@ -1444,7 +1493,9 @@ impl GpuModel<'_> {
                         }
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
-                    if let Some(s) = shared { g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?; }
+                    if let Some(s) = shared {
+                        g.gemm_dense(&s.down, t, at(l.shg), c.n_ff_shexp, at(l.shy), ne, bf)?;
+                    }
                     // Expert rows are slots (token, j) sorted by expert, not tokens.
                     probe(&mut tr, "experts_gate_up", &pf.slab, at(l.ge), c.n_ff_exp, t * k)?;
                     probe(&mut tr, "experts_down", &pf.slab, at(l.ye), ne, t * k)?;
@@ -1462,6 +1513,10 @@ impl GpuModel<'_> {
                         let experts = plan_early(cache, il + 1, t, frac, early_utilization, true);
                         stage_early(cache, il + 1, &experts)?;
                         ahead = Some(experts);
+                    }
+                    // Shared-expert LoRA delta: must run before the combine step below uses `sh`.
+                    if shared.is_some() {
+                        self.apply_lora_dense(il, crate::model::DenseProj::Down, at(l.shg), at(l.shy), c.n_ff_shexp, ne, t)?;
                     }
                     // Routed-expert LoRA on the resident rows of `ye` (unweighted, before the combine). The CPU rows
                     // (expert -1 here) come from `expert_rows` with their delta added.
@@ -1665,19 +1720,33 @@ impl GpuModel<'_> {
                 let (Mixer::Attn { q, k, v, qn, kn, o, sink, .. }, Ffn::Dense { gate, up, down }) = (&ly.mixer, &ly.ffn) else { unreachable!() };
                 let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                 let kvt = bt.kvt.addr() + (8 * i * 2 * bt.rows) as u64;
+                let il = self.first + i;
                 g.rms_norm(x, ne, ly.attn_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
                 g.gemm_dense(q, t, h, ne, at(l.a), nh * qs, BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::Q, h, at(l.a), ne, nh * qs, t)?;
                 g.gemm_dense(k, t, h, ne, kraw, kv, SAME_X | BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::K, h, kraw, ne, kv, t)?;
                 g.gemm_dense(v, t, h, ne, vv, kv, SAME_X | BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::V, h, vv, ne, kv, t)?;
                 let win = c.swa.get(self.first + i).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                 g.rms_norm_rope_qk_rows(at(l.a), qs, qn.ptr, at(l.b), nh, kraw, kn.ptr, kk, nkv, hd, eps, c.n_rot, step, c.rope_base, vv, kvt, t)?;
                 g.attn_rows(at(l.b), if c.q_gate { at(l.a) } else { 0 }, at(l.d), bt.attp.addr(), step, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), t,
                             sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                 g.gemm_dense(o, t, at(l.d), nh * hd, x, ne, 2 | BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::O, at(l.d), x, nh * hd, ne, t)?;
                 g.rms_norm(x, ne, ly.post_norm.as_ref().unwrap().ptr, h, ne, ne, t, eps)?;
                 g.gemm_dense(gate, t, h, ne, at(l.ge), c.n_ff, BATCHED)?;
-                g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::Gate, h, at(l.ge), ne, c.n_ff, t)?;
+                if self.has_lora_proj(il, crate::model::DenseProj::Up) {
+                    // The fused act=1 GEMM would fold the product into `ge` before the delta can land on `up`.
+                    g.gemm_dense(up, t, h, ne, at(l.ye), c.n_ff, SAME_X | BATCHED)?;
+                    self.apply_lora_dense(il, crate::model::DenseProj::Up, h, at(l.ye), ne, c.n_ff, t)?;
+                    g.swiglu(at(l.ge), at(l.ye), c.n_ff * t)?;
+                } else {
+                    g.gemm_dense(up, t, h, ne, at(l.ge), c.n_ff, 1 | SAME_X | BATCHED)?;
+                }
                 g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | BATCHED)?;
+                self.apply_lora_dense(il, crate::model::DenseProj::Down, at(l.ge), x, c.n_ff, ne, t)?;
                 g.kick()?;
             }
             }
@@ -1709,7 +1778,7 @@ impl GpuModel<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, pack_expert_rows, split_cpu_experts};
+    use super::{plan, GpuModel, pack_expert_rows, split_cpu_experts};
     use crate::backend::{Backend, Buf, GpuTensor};
     use crate::gguf::Gguf;
     use crate::model::Model;
@@ -1892,6 +1961,31 @@ mod tests {
         assert!(split_cpu_experts(&mut missed, &off, &[], 0.02, true, true).is_empty());
         assert_eq!(split_cpu_experts(&mut missed, &off, &[], 0.02, false, true), [0]);
         assert_eq!(missed, [1]);
+    }
+
+    /// The slab's `take()` allocator must keep every region start on a 16-byte (4 x f32) boundary: the CUDA GEMMs
+    /// issue float4 loads, and an odd `chunk` used to leave regions an odd number of floats apart. Covers the plain,
+    /// hyper-connection and MHC allocator branches over the odd chunks 1, 5 and 17.
+    #[test]
+    fn prefill_plan_keeps_regions_16_byte_aligned_for_odd_chunks() {
+        fn regions(p: &super::Plan) -> [usize; 26] {
+            let l = &p.lay;
+            [l.h, l.a, l.b, l.c, l.d, l.e, l.rl, l.wts, l.ge, l.ye, l.shg, l.shy, l.sg, l.hr,
+             l.xn, l.lo, l.hg, l.pk, l.pq, l.pg, l.pn, l.pv, l.inj, l.mix, l.mo, l.emb]
+        }
+        let plain = write_tiny_qwen3_gguf("align_plain");
+        let hc = write_tiny_mtp_gguf("align_hc", 2);
+        for (tag, path) in [("plain", &plain.0), ("hc", &hc.0)] {
+            let gg = Gguf::open(path).unwrap();
+            let m = Model::load(&gg).unwrap();
+            for chunk in [1usize, 5, 17] {
+                let p = plan(&m, chunk);
+                for (i, &off) in regions(&p).iter().enumerate() {
+                    assert_eq!(off % 4, 0, "{tag} chunk {chunk}: region #{i} at float {off} is not 16-byte aligned");
+                    assert!(off <= p.total, "{tag} chunk {chunk}: region #{i} at {off} past total {}", p.total);
+                }
+            }
+        }
     }
 
     /// Under `--parallel`, `between` runs `Sched::run`. When only a shifted image slot (`rope_offset != 0`) decodes

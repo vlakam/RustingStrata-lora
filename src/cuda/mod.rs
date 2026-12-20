@@ -20,8 +20,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 100] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 104] = [
+    "lora_a", "lora_b", "lora_dense_decode", "lora_dense_decode_fused", "lora_dense_a", "lora_dense_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_s", "qsa_select", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "topk_part", "topk_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash_capture", "dflash2_conv", "hadamard",
@@ -2779,6 +2779,24 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    fn has_lora_dense(&self) -> bool { true }
+    fn lora_dense_decode(&self, a: u64, b: u64, rank: usize, in_dim: usize, out_dim: usize,
+                         x: u64, rows: usize, mult: f32, y: u64) -> anyhow::Result<()> {
+        if out_dim == 0 || rows == 0 { return Ok(()); }
+        anyhow::ensure!(rank <= 32, "lora_dense_decode: rank {} exceeds fused kernel limit 32", rank);
+        // Fused single-CTA-per-row kernel: h = A @ x in shared, then y += mult * B @ h.
+        // One launch per delta instead of two; no global scratch traffic.
+        launch!(self, "lora_dense_decode_fused", cfg((rows as u32, 1), 256, 0), a, b, rank as i32, in_dim as i32, out_dim as i32, x, mult, y);
+        Ok(())
+    }
+    fn lora_dense_prefill(&self, a: u64, b: u64, rank: usize, in_dim: usize, out_dim: usize,
+                          x: u64, rows: usize, mult: f32, tmp: u64, y: u64) -> anyhow::Result<()> {
+        if rows == 0 || out_dim == 0 { return Ok(()); }
+        launch!(self, "lora_dense_a", cfg((rows as u32, rank as u32), 256, 0), a, rank as i32, in_dim as i32, x, rows as i32, tmp);
+        launch!(self, "lora_dense_b", cfg((out_dim.div_ceil(256) as u32, rows as u32), 256, 0), b, rank as i32, out_dim as i32, tmp, rows as i32, mult, y);
+        Ok(())
+    }
+
     // gemvq runs more than 4 rows 4 at a time; each row's sums are the same either way.
     fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
     fn host_share(&self) -> bool { true }
@@ -3296,8 +3314,8 @@ mod tests {
     #[test]
     fn kernel_names() {
         let (sm70, sm80) = (super::kernel_names_with(false, false), super::kernel_names_with(true, false));
-        assert_eq!(sm80.len(), 598);
-        assert_eq!(sm70.len(), 526);
+        assert_eq!(sm80.len(), 602);
+        assert_eq!(sm70.len(), 530);
         assert!(sm70.iter().any(|n| n == "ink_attn_128_q5"));
         assert!(sm70.iter().all(|n| !n.starts_with("gemmi") && !n.starts_with("gemmd")),
             "sm_70 must not load the int8 prefill GEMM: {:?}",
@@ -3312,7 +3330,7 @@ mod tests {
     #[test]
     fn kernel_names_tu11x_dp4a() {
         let tu11x = super::kernel_names_with(false, true);
-        assert_eq!(tu11x.len(), 574);
+        assert_eq!(tu11x.len(), 578);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
         assert!(tu11x.iter().all(|n| !n.starts_with("gemmd")),

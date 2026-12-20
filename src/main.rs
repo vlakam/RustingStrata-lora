@@ -1919,7 +1919,7 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu, false)
+        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu, self.gpu)
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {

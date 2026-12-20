@@ -7735,6 +7735,99 @@ extern "C" __global__ void lora_b(const float* B, int rank, int n, int nexp, con
     y[(size_t)d * n + o] += mult * s;
 }
 
+// Fused dense LoRA decode: delta[o] = mult * sum_r B[o, r] * sum_i A[r, i] * x[i], one pass over inputs.
+// For M=1 decode only (single token). A is [rank, in_dim], B is [out_dim, rank], x is [1, in_dim], y is [1, out_dim].
+// Grid (out_dim, 1). Block (256, 1, 1).
+extern "C" __global__ void lora_dense_decode(const float* A, const float* B, int rank, int in_dim, int out_dim,
+                                               const float* x, float mult, float* y) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    const float* b = B + (size_t)o * rank;
+    float s = 0.0f;
+    for (int r = 0; r < rank; r++) {
+        const float* a = A + (size_t)r * in_dim;
+        float t = 0.0f;
+        for (int i = 0; i < in_dim; i++) t += a[i] * x[i];
+        s += b[r] * t;
+    }
+    y[o] += mult * s;
+}
+
+// Fused dense LoRA decode (v2): single CTA per row. Computes h = A @ x into shared memory via warp-parallel
+// dot products (rank sequential block_sums, each striding in_dim across 256 threads), then strides over output
+// elements reading h from shared. Cuts decode launches from 2 per delta to 1, eliminates global scratch traffic.
+// Grid (1, rows). Block (256, 1, 1).
+extern "C" __global__ void lora_dense_decode_fused(const float* A, const float* B, int rank, int in_dim, int out_dim,
+                                                     const float* x, float mult, float* y) {
+    __shared__ float sh[32];  // h[0..rank), rank <= 32 for Pi-Agent v5.0
+    int row = blockIdx.x;
+    const float* xrow = x + (size_t)row * in_dim;
+    float* yrow = y + (size_t)row * out_dim;
+
+    // Stage 1: cooperatively compute h[r] = dot(A[r, :], xrow) for all r in [0, rank).
+    // Each thread strides over in_dim accumulating rank partial sums simultaneously (x read once per i).
+    // Then reduce all rank values across threads in one shared-memory pass.
+    float acc[32];
+    for (int r = 0; r < rank; r++) acc[r] = 0.0f;
+    for (int i = threadIdx.x; i < in_dim; i += blockDim.x) {
+        float xi = xrow[i];
+        for (int r = 0; r < rank; r++) acc[r] += A[(size_t)r * in_dim + i] * xi;
+    }
+    // Reduce: warp-shuffle within each warp, lane 0 writes to shared, then warp 0 sums across warps.
+    // Shared layout: 32 lanes x 32 ranks = 4 KiB (fits within 48 KiB default).
+    __shared__ float red[32 * 32];  // [lane][rank]
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = (int)(blockDim.x >> 5);
+    // Warp-level reduction for each r.
+    for (int r = 0; r < rank; r++) {
+        float v = acc[r];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+        if (lane == 0) red[warp * 32 + r] = v;
+    }
+    __syncthreads();
+    // Warp 0, lanes 0..rank-1: sum across all warps for this rank.
+    if (warp == 0 && lane < rank) {
+        float s = 0.0f;
+        for (int w = 0; w < nw; w++) s += red[w * 32 + lane];
+        sh[lane] = s;
+    }
+    __syncthreads();
+
+    // Stage 2: each thread strides over output elements, reading h from shared (<= 128 bytes).
+    for (int o = threadIdx.x; o < out_dim; o += blockDim.x) {
+        const float* b = B + (size_t)o * rank;
+        float s = 0.0f;
+        for (int r = 0; r < rank; r++) s += b[r] * sh[r];
+        yrow[o] += mult * s;
+    }
+}
+
+// Two-step dense LoRA for prefill. First step: tmp[row, r] = A[r] . x[row]. A is [rank, in_dim], x is [rows, in_dim],
+// tmp is [rows, rank]. Grid (rows, rank). Block (256, 1, 1).
+extern "C" __global__ void lora_dense_a(const float* A, int rank, int in_dim, const float* x, int rows, float* tmp) {
+    int row = blockIdx.x, r = blockIdx.y;
+    if (row >= rows) return;
+    const float* a = A + (size_t)r * in_dim;
+    const float* xrow = x + (size_t)row * in_dim;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < in_dim; i += blockDim.x) s += a[i] * xrow[i];
+    s = block_sum(s);
+    if (threadIdx.x == 0) tmp[(size_t)row * rank + r] = s;
+}
+
+// Second step: y[row, o] += mult * B[o] . tmp[row]. B is [out_dim, rank], tmp is [rows, rank], y is [rows, out_dim].
+// Grid (out_dim, rows). Block (256, 1, 1).
+extern "C" __global__ void lora_dense_b(const float* B, int rank, int out_dim, const float* tmp, int rows, float mult,
+                                         float* y) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y;
+    if (o >= out_dim || row >= rows) return;
+    const float* b = B + (size_t)o * rank;
+    const float* tmprow = tmp + (size_t)row * rank;
+    float s = 0.0f;
+    for (int r = 0; r < rank; r++) s += b[r] * tmprow[r];
+    y[(size_t)row * out_dim + o] += mult * s;
+}
+
 extern "C" __global__ void kv_to_h(const u16* kc, const u16* vc, u16* k16, u16* v16, int rows, int n, int hd) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n / 8) return;
