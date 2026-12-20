@@ -41,10 +41,31 @@ pub struct Model<'a> {
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
+    /// The adapter plan every path consumes: baking, the GPU upload and the CPU run-time deltas.
+    pub lora_plan: Vec<crate::lora_plan::LoraPlanEntry>,
 }
 
 /// One adapter on one matrix: y += mult * B (A x), with A `rank` x `in` and B `out` x `rank` (row-major).
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
+
+/// Dense projection hook in the GPU forward: which tensor of the layer the delta applies to.
+/// `Qkv` is for fused qkv+gate adapters that need splitting on the device by the qkv gate's row split; `DeltaGate`
+/// is the DeltaNet gate half of that split, and a standalone `attn_gate.weight`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseProj {
+    Q,
+    K,
+    V,
+    O,
+    Gate,
+    Up,
+    Down,
+    Qkv,
+    DeltaGate,
+    Ssm,
+    SsmBeta,
+    SsmAlpha,
+}
 
 /// Select with an optional ranking bias; the selected weights always use the unbiased probabilities.
 fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -> Vec<(usize, f32)> {
@@ -354,10 +375,13 @@ impl<'a> Model<'a> {
         Self::load_with_aux(g, None, loras)
     }
     pub fn load_with_aux(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)]) -> anyhow::Result<Model<'a>> {
-        Self::load_with_matvec(g, aux, loras, false)
+        Self::load_with_matvec(g, aux, loras, false, false)
     }
 
-    pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool) -> anyhow::Result<Model<'a>> {
+    /// `gpu_lora` marks a load whose adapter deltas may run on the GPU at run time: eligible pairs stay unbaked and
+    /// the plan's Runtime records feed the GPU upload; the CPU reference and the fast CPU path still apply every
+    /// delta themselves (`lora_rt`), so a GPU load that falls back to the CPU stays correct.
+    pub fn load_with_matvec(g: &'a Gguf, aux: Option<&'a Gguf>, loras: &[(String, f32)], fast_matvec: bool, gpu_lora: bool) -> anyhow::Result<Model<'a>> {
         let mut cfg = ModelConfig::from_gguf(g)?;
         // A DFlash draft given on the command line replaces the target's own MTP head; without this the draft was
         // ignored without a word for a target GGUF that carries one.
@@ -399,7 +423,7 @@ impl<'a> Model<'a> {
         let mut draft_model = None;
         if is_standalone_draft {
             let ag = aux.unwrap();
-            let dm = Self::load_with_matvec(ag, None, &[], fast_matvec)?;
+            let dm = Self::load_with_matvec(ag, None, &[], fast_matvec, false)?;
             anyhow::ensure!(
                 dm.cfg.n_vocab == cfg.n_vocab,
                 "standalone draft model vocab ({}) != target vocab ({})",
@@ -570,12 +594,12 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
-        m.apply_lora(loras)?;
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new(), lora_plan: Vec::new() };
+        m.apply_lora(loras, gpu_lora)?;
         Ok(m)
     }
 
-    pub fn apply_lora(&mut self, specs: &[(String, f32)]) -> anyhow::Result<()> {
+    pub fn apply_lora(&mut self, specs: &[(String, f32)], gpu_lora: bool) -> anyhow::Result<()> {
         // Load everything before touching the current overlays, so a bad adapter leaves the model unchanged.
         let loras: Vec<Lora> = specs.iter().map(|(path, scale)| load_lora(path, *scale)).collect::<anyhow::Result<_>>()?;
         // Routed-expert adapters are not baked (`bake_lora` checks the others): they index activations and the
@@ -589,35 +613,64 @@ impl<'a> Model<'a> {
         self.w.clear_baked();
         self.lora_rt.clear();
         self.loras = loras;
-        // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
-        // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
-        // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
-        for lora in &self.loras {
-            for (name, e) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
-                let Ok(base) = self.w.get(name) else { crate::say!("lora: target {name} not found, skipping"); continue };
-                if e.n_expert != 1 || base.cols != e.in_dim || base.rows != e.out_dim {
-                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{} with {} experts; skipping", base.rows, base.cols, e.out_dim, e.in_dim, e.n_expert);
-                    continue;
-                }
-                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / e.rank as f32 } else { lora.scale };
-                if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight")
-                    && let (Ok(qkv), Ok(gate)) = (self.w.get(&format!("{prefix}.attn_qkv.weight")), self.w.get(&format!("{prefix}.attn_gate.weight")))
-                    && qkv.rows + gate.rows == e.out_dim
-                {
-                    let split = qkv.rows * e.rank;
-                    self.lora_rt.entry(qkv.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][..split].to_vec() });
-                    self.lora_rt.entry(gate.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0][split..].to_vec() });
-                } else {
-                    self.lora_rt.entry(base.data.as_ptr() as usize).or_default()
-                        .push(RtLora { mult, rank: e.rank, a: e.a[0].clone(), b: e.b[0].clone() });
-                }
+        // One plan for every path: discovery is backend-independent; `finalize` splits Runtime vs Baked once the
+        // backend is known (the fast CPU path runs every delta at run time, the reference path bakes what the GPU
+        // cannot run, and the GPU upload consumes the same records).
+        let mut plan = crate::lora_plan::build(&self.w, &self.loras);
+        crate::lora_plan::finalize(&mut plan, gpu_lora, self.fast_matvec);
+        let mut scale0 = 0;
+        for rec in &plan {
+            if rec.disp == crate::lora_plan::Disposition::Rejected {
+                crate::say!("lora: target {} rejected: {}", rec.source, rec.reason.as_deref().unwrap_or("invalid"));
             }
+            if rec.disp == crate::lora_plan::Disposition::Scale0 { scale0 += 1; }
         }
-        if !self.lora_rt.is_empty() { crate::say!("lora: {} tensors take their deltas at run time", self.lora_rt.len()); }
+        if scale0 > 0 { crate::say!("lora: {scale0} scale-zero entries excluded from baking and the expert cache"); }
+        // The CPU run-time deltas key on the base tensor's address; fill them from the plan on every path so a
+        // reference+GPU model that falls back to the CPU still applies the deltas the GPU branch would have run.
+        for rec in plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime) {
+            let Some(ptr) = rec.base_ptr else { continue };
+            let (a, b) = rec.factors_checked(&self.loras)?;
+            self.lora_rt.entry(ptr).or_default().push(RtLora {
+                mult: rec.mult, rank: rec.rank, a: a.to_vec(), b: b.to_vec(),
+            });
+        }
+        self.lora_plan = plan;
+        if !self.fast_matvec { self.w.bake_lora(&self.loras, &self.lora_plan)?; }
+        // Baking replaces a baked target's base tensor with a new F32 copy. Runtime records on the same tensor must
+        // follow the new address, or their deltas hang off the address of the tensor that no longer exists.
+        if !self.w.lora_baked.is_empty() {
+            let mut rebuilt: HashMap<usize, Vec<RtLora>> = HashMap::new();
+            for rec in self.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime) {
+                let Some(ptr) = rec.base_ptr else { continue };
+                let ptr = if self.w.lora_baked.contains(&rec.source) {
+                    self.w.get(&rec.source).map(|t| t.data.as_ptr() as usize).unwrap_or(ptr)
+                } else { ptr };
+                let (a, b) = rec.factors_checked(&self.loras)?;
+                rebuilt.entry(ptr).or_default().push(RtLora {
+                    mult: rec.mult, rank: rec.rank, a: a.to_vec(), b: b.to_vec(),
+                });
+            }
+            self.lora_rt = rebuilt;
+        }
+        let rt_recs = self.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime).count();
+        let mut rt_src: std::collections::HashSet<(usize, &str)> = std::collections::HashSet::new();
+        for rec in self.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Runtime) {
+            rt_src.insert((rec.adapter, rec.source.as_str()));
+        }
+        let src_pairs = self.loras.iter()
+            .map(|l| l.entries.keys().filter(|n| !n.ends_with("ffn_down_exps.weight")).count()).sum::<usize>();
+        let routed = self.loras.iter()
+            .map(|l| l.entries.keys().filter(|n| n.ends_with("ffn_down_exps.weight")).count()).sum::<usize>();
+        let rejected = self.lora_plan.iter().filter(|r| r.disp == crate::lora_plan::Disposition::Rejected).count();
+        let baked_n = self.w.lora_baked.len();
+        let baked_b: usize = self.w.lora_baked.iter()
+            .map(|n| self.w.get(n).map_or(0, |t| t.rows * t.cols * 4)).sum();
+        let (a_bytes, b_bytes) = crate::lora_plan::runtime_factor_bytes(&self.lora_plan, &self.loras);
+        crate::say!("lora: {src_pairs} source pairs -> {n_rt} runtime sources ({rt_recs} projection records, \
+            {} + {} = {} MiB factors), {baked_n} baked ({} MiB F32), {scale0} scale-zero, \
+            {rejected} rejected, {routed} routed-expert",
+            a_bytes >> 20, b_bytes >> 20, (a_bytes + b_bytes) >> 20, baked_b >> 20, n_rt = rt_src.len());
         Ok(())
     }
 
@@ -2313,9 +2366,9 @@ mod tests {
         let (a, b): (Vec<f32>, Vec<f32>) = ((0..128).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect(), (0..128).map(|i| ((i * 5 % 11) as f32 - 5.0) * 0.03).collect());
         let adapter = adapter_file("runtime_lora", "blk.0.ffn_down.weight", 64, 2, 64, &a, &b);
         let spec = [(adapter.display().to_string(), 1.0)];
-        let (rt, plain) = (Model::load_with_matvec(&g, None, &spec, true).unwrap(), Model::load_with_matvec(&g, None, &[], true).unwrap());
+        let (rt, plain) = (Model::load_with_matvec(&g, None, &spec, true, false).unwrap(), Model::load_with_matvec(&g, None, &[], true, false).unwrap());
         assert!(rt.w.lora_baked.is_empty() && rt.lora_rt.len() == 1, "the fast path must not bake");
-        let mut baked = Model::load_with_matvec(&g, None, &spec, false).unwrap();
+        let mut baked = Model::load_with_matvec(&g, None, &spec, false, false).unwrap();
         assert!(baked.lora_rt.is_empty() && !baked.w.lora_baked.is_empty());
         baked.fast_matvec = true;
         let x: Vec<f32> = (0..64).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01).collect();
@@ -2356,7 +2409,7 @@ mod tests {
         make_qwen3(&path, 0);
         let g = Gguf::open(&path).unwrap();
         let adapter = tiny_adapter("cpu_projection");
-        let model = Model::load_with_matvec(&g, Some(&g), &[(adapter.display().to_string(), 1.0)], true).unwrap();
+        let model = Model::load_with_matvec(&g, Some(&g), &[(adapter.display().to_string(), 1.0)], true, false).unwrap();
         assert!(model.fast_matvec && model.draft_model.as_ref().unwrap().fast_matvec);
         assert_eq!(model.loras.len(), 1);
         assert!(!Model::load(&g).unwrap().fast_matvec);

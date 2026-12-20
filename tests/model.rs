@@ -180,7 +180,7 @@ fn qwen4exp_qsa_matches_llama() {
 fn batched_prefill_matches_steps() {
     let Some(p) = common::model_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    let m = Model::load_with_matvec(&g, None, &[], true, false).unwrap();
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
     let ids = &tok.encode(&text).unwrap()[..39];
@@ -202,7 +202,7 @@ fn batched_prefill_matches_steps() {
 fn qwen4exp_batched_prefill_matches_steps() {
     let Some(p) = common::qwen4_path() else { return };
     let g = Gguf::open(&p).unwrap();
-    let mut m = Model::load_with_matvec(&g, None, &[], true).unwrap();
+    let mut m = Model::load_with_matvec(&g, None, &[], true, false).unwrap();
     m.cfg.idx_top_k = 8;
     let tok = Tokenizer::from_gguf(&g).unwrap();
     let text = "The quick brown fox jumps over the lazy dog. ".repeat(8);

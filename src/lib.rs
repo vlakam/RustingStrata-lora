@@ -15,6 +15,7 @@ pub mod config;
 pub mod gguf;
 pub mod quant;
 pub mod weights;
+pub mod lora_plan;
 pub mod ops;
 pub mod sampling;
 pub mod grammar;

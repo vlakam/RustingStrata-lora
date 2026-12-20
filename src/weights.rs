@@ -383,6 +383,11 @@ impl<'a> Weights<'a> {
             {
                 self.split_qkv_gate(prefix, orig);
             }
+            if let Some(prefix) = name.strip_suffix(".ssm_beta_alpha.weight")
+                && let Ok(orig) = self.get(&name)
+            {
+                self.split_beta_alpha(prefix, orig);
+            }
         }
         self.baked.clear();
     }
@@ -399,26 +404,29 @@ impl<'a> Weights<'a> {
         self.built.insert(gate_name, Tensor { rows: gate_rows, data: &qkvg.data[split_at..], ..qkvg });
     }
 
-    pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
-        let mut todo = vec![];
-        for lora in loras {
-            for (name, entry) in &lora.entries {
-                if name.ends_with("ffn_down_exps.weight") { continue; }
-                if entry.n_expert != 1 {
-                    crate::say!("lora: target {name} has {} experts, expected 1; skipping", entry.n_expert);
-                    continue;
-                }
-                let base = match self.get(name) { Ok(t) => t, Err(_) => { crate::say!("lora: target {name} not found, skipping"); continue; } };
-                if base.cols != entry.in_dim || base.rows != entry.out_dim {
-                    crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
-                    continue;
-                }
-                todo.push((lora, name, entry));
-            }
-        }
+    /// Re-slice a fused `blk.{il}.ssm_beta_alpha.weight` view into `ssm_beta` and `ssm_alpha` (preserving their row
+    /// split), so a baked or restored parent leaves the two views on the parent's new bytes.
+    fn split_beta_alpha(&mut self, prefix: &str, ba: Tensor<'a>) {
+        let beta_name = format!("{prefix}.ssm_beta.weight");
+        let alpha_name = format!("{prefix}.ssm_alpha.weight");
+        let (Some(beta), Some(alpha)) = (self.built.get(&beta_name), self.built.get(&alpha_name)) else { return };
+        let (beta_rows, alpha_rows) = (beta.rows, alpha.rows);
+        if ba.rows != beta_rows + alpha_rows { return; }
+        let split_at = beta_rows * ba.row_bytes();
+        self.built.insert(beta_name, Tensor { rows: beta_rows, data: &ba.data[..split_at], ..ba });
+        self.built.insert(alpha_name, Tensor { rows: alpha_rows, data: &ba.data[split_at..], ..ba });
+    }
+
+    pub fn bake_lora(&mut self, loras: &[crate::model::Lora], plan: &[crate::lora_plan::LoraPlanEntry]) -> anyhow::Result<()> {
+        // The plan decides what bakes: Runtime records stay quantized (the GPU or the CPU fast path adds the delta
+        // at run time), Scale0 and Rejected records never apply, everything else becomes an F32 copy. Fused split
+        // records bake the parent's rows this record owns (`b_off`), so both halves land in one baked tensor.
+        let todo: Vec<&crate::lora_plan::LoraPlanEntry> = plan.iter()
+            .filter(|r| r.disp == crate::lora_plan::Disposition::Baked)
+            .collect();
         // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
         // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
-        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
+        let mut names: Vec<&str> = todo.iter().map(|r| r.source.as_str()).collect();
         names.sort();
         names.dedup();
         let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
@@ -428,30 +436,37 @@ impl<'a> Weights<'a> {
                 names.len(), need >> 20, avail >> 20);
         }
         if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
-        for (lora, name, entry) in todo {
-            let base = self.get(name)?;
+        for rec in todo {
+            let base = self.get(&rec.source)?;
+            let row_off = rec.b_off / rec.rank;
+            anyhow::ensure!(base.cols == rec.in_dim && base.rows >= row_off + rec.out_dim,
+                "lora: target {} is {}x{}, adapter is {}x{}", rec.source, base.rows, base.cols, row_off + rec.out_dim, rec.in_dim);
             let mut w = base.to_f32();
-            let (a, b) = (&entry.a[0], &entry.b[0]);
-            let (rank, in_dim) = (entry.rank, entry.in_dim);
-            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
+            let Some((a, b)) = rec.factors(loras) else {
+                anyhow::bail!("lora: target {} lost its factors between the plan and the bake", rec.source);
+            };
             // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
-            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
-                for r in 0..rank {
-                    let c = mult * b[o * rank + r];
-                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+            w.par_chunks_mut(rec.in_dim).enumerate().for_each(|(o, row)| {
+                if o < row_off || o >= row_off + rec.out_dim { return; }
+                for r in 0..rec.rank {
+                    let c = rec.mult * b[(o - row_off) * rec.rank + r];
+                    for (wv, av) in row.iter_mut().zip(&a[r * rec.in_dim..(r + 1) * rec.in_dim]) { *wv += c * av; }
                 }
             });
-            self.built.remove(name);
-            self.baked.remove(name);
+            self.built.remove(rec.source.as_str());
+            self.baked.remove(rec.source.as_str());
             let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
             // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
             let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
             let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
-            self.baked.insert(name.clone(), bytes);
-            self.built.insert(name.clone(), t);
-            self.lora_baked.insert(name.clone());
-            if let Some(prefix) = name.strip_suffix(".attn_qkv_gate.weight") {
+            self.baked.insert(rec.source.clone(), bytes);
+            self.built.insert(rec.source.clone(), t);
+            self.lora_baked.insert(rec.source.clone());
+            if let Some(prefix) = rec.source.strip_suffix(".attn_qkv_gate.weight") {
                 self.split_qkv_gate(prefix, t);
+            }
+            if let Some(prefix) = rec.source.strip_suffix(".ssm_beta_alpha.weight") {
+                self.split_beta_alpha(prefix, t);
             }
         }
         Ok(())
