@@ -1,6 +1,16 @@
-# RustingStrata
+# RustingStrata — runtime LoRA fork
 
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
+
+> **What this fork is.** A branch of [RustingStrata](https://github.com/RustingStudio/RustingStrata) that adds
+> runtime LoRA support on the GPU. Adapter deltas are applied at inference time directly on the quantized weights —
+> no expanded F32 copies of the adapted matrices, so the VRAM cost stays small. Fused LoRA projections whose adapter
+> has structurally zero columns are compacted losslessly: the active rank subset is packed and offset into the shared
+> A matrix, so the kernels do less work with no accuracy loss.
+>
+> On a 4070 Ti SUPER running Qwen4-35B-A3B UD-IQ4_XS with the Pi-Agent v5 LoRA, this keeps decode at 77.7% of
+> baseline with ~40 MB of extra VRAM. On upstream `main`, the same adapter adds almost 6 GB and evicts nearly 3k
+> experts from the cache. See [docs/LORA.md](docs/LORA.md) for how `--lora` works.
 
 RustingStrata is a pure-Rust inference engine for GGUF models, built for MoE models that do not fit in VRAM. Experts
 that do not fit in VRAM run on the CPU at the same time as the GPU work. It runs on CUDA and Vulkan with no C++ build
